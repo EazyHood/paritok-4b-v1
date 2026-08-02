@@ -281,8 +281,36 @@ class CompressionPipeline:
         if self.storage.is_shadow_pinned(sid):
             return self._skip(content, original_tokens, "pinned_shadow")
 
-        # 4. Cache check (idempotent: same content always gets same sid)
-        cached = self.storage.get_cached_compressed(sid)
+        # The model is fed model_input when supplied, so kind must be classified from
+        # the same text. Resolving it here rather than at step 5 lets the cache key
+        # carry the real kind instead of the caller's None, and gives every backend a
+        # real kind (without it only LocalModelStrategy sniffs kind internally;
+        # GpuServerStrategy would forward kind=None to the server).
+        model_text = model_input if model_input is not None else content
+        if kind is None:
+            kind = classify_kind_from_content(model_text)
+
+        # Cap the intent BEFORE the key is built. 1.3.7 truncates query to the budget
+        # that keeps system + intent + content under num_ctx, so the capped query is
+        # what actually reaches the model and therefore what the cached answer belongs
+        # to. Keying on the raw query would split the cache on a tail the compressor
+        # never saw: two requests that cap to the same intent would miss each other.
+        if query:
+            query = self._cap_intent(query, model_text, kind)
+
+        # The compressed result depends on query, level and kind as well as on the
+        # content -- query is documented as driving keep/drop -- so all four belong
+        # in the key. Keying on content alone returned the first caller's answer to
+        # every later caller: a different intent and a different level came back
+        # byte-identical, with cache_hit=True and nothing to say which intent
+        # produced it. `sid` deliberately stays content-only, because expand_context
+        # resolves originals by content and that behaviour is correct.
+        cache_key = content_hash(
+            "\x00".join([sid, level or "", kind or "", query or ""])
+        )
+
+        # 4. Cache check (same content AND same intent gets the same answer)
+        cached = self.storage.get_cached_compressed(cache_key)
         if cached is not None:
             if source:
                 self.storage.set_shadow_for_path(source, sid)
@@ -295,21 +323,9 @@ class CompressionPipeline:
                 metadata={"cache_hit": True},
             )
 
-        # 5. Call model (SEG protocol: intent + kind + level). Feed model_input when
-        # given (e.g. line-numbered form) — content still governs everything else.
-        model_text = model_input if model_input is not None else content
-        # Classify kind centrally so every backend receives a real kind. Without
-        # this only LocalModelStrategy sniffs it internally; GpuServerStrategy would
-        # forward kind=None to the server. Classify on model_text (what the model
-        # actually sees), matching the local fallback.
-        if kind is None:
-            kind = classify_kind_from_content(model_text)
-        # Cap the intent so system + intent + content chunk always fit num_ctx. A huge
-        # query otherwise overflows the window and the backend 400s -> uncompressed
-        # passthrough. Trims only the compressor's keep/drop guidance, never the real
-        # request to the LLM.
-        if query:
-            query = self._cap_intent(query, model_text, kind)
+        # 5. Call model (SEG protocol: intent + kind + level). model_text, kind and the
+        # capped query are resolved above, before the cache key is built, so the key
+        # reflects exactly what the model is about to receive.
         try:
             compressed = self._model.compress(
                 model_text,
@@ -352,7 +368,7 @@ class CompressionPipeline:
             self.storage.set_shadow_for_path(source, sid)
         else:
             tagged = f"[REF:{sid}] {compressed}"
-        self.storage.cache_compressed(sid, tagged)
+        self.storage.cache_compressed(cache_key, tagged)
 
         tagged_tokens = count_tokens(tagged, enc)
 
